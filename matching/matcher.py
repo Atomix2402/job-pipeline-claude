@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from llm.provider import complete_json
 
 MATCH_CONFIDENCE = 0.8
+NEW_APP_CONFIDENCE = 0.6
 EVENT_CONFIDENCE = 0.7
 BODY_CHARS = 1500      # text sent to the LLM
 EVIDENCE_CHARS = 4000  # text scanned locally for the company name
@@ -97,6 +98,11 @@ online assessment is "assessment". Interview invitations and recruiter screening
 are "interview". "acknowledgement" means the application was received or submitted."""
 
 
+def _has_word(word: str, text: str) -> bool:
+    """Whole-word match: 'citi' must not match inside 'cities' or 'capacities'."""
+    return word in set(re.findall(r"[a-z0-9]+", text.lower()))
+
+
 def _company_key(name: str) -> str:
     tokens = [t for t in re.findall(r"[a-z0-9]+", name.lower()) if t not in COMPANY_NOISE]
     return tokens[0] if tokens else ""
@@ -108,8 +114,8 @@ def _company_evidence(job: dict, email: dict) -> bool:
     if not key:
         return False
     haystack = " ".join([email["sender"], email["subject"], email.get("snippet", ""),
-                         email["body"][:EVIDENCE_CHARS], " ".join(email.get("links", []))]).lower()
-    return key in haystack
+                         email["body"][:EVIDENCE_CHARS], " ".join(email.get("links", []))])
+    return _has_word(key, haystack)
 
 
 def _email_date(email: dict) -> str:
@@ -138,8 +144,12 @@ def _num(value) -> float:
 APPLICATION_RE = re.compile(
     r"application (was )?(sent|received|submitted)|thank(s| you) for applying|"
     r"successfully applied|we('ve| have)? received your application|"
-    r"your application (to|for|has been)", re.I)
+    r"your application (to|for|has been|was)|track of your application|"
+    r"application (status|update)|you('ve| have) applied|applied (to|for)", re.I)
 ALERT_RE = re.compile(r"job alert|jobs? (recommended|you may like|for you)|new jobs", re.I)
+NOT_APPLICATION_RE = re.compile(
+    r"unpublished job|verify your|verification code|one[- ]time|\botp\b|reset your password|"
+    r"confirm your email|webinar|newsletter", re.I)
 
 EXTRACT_SYSTEM = (
     "You extract details from a job-application confirmation email. Reply with JSON only. "
@@ -148,8 +158,14 @@ EXTRACT_SYSTEM = (
 
 
 def _looks_like_application(email: dict) -> bool:
-    head = f"{email['subject']} {email.get('snippet', '')} {email['body'][:800]}"
-    return bool(APPLICATION_RE.search(head)) and not ALERT_RE.search(email["subject"])
+    subject = email["subject"]
+    if ALERT_RE.search(subject) or NOT_APPLICATION_RE.search(subject):
+        return False
+    head = f"{subject} {email.get('snippet', '')} {email['body'][:800]}"
+    if APPLICATION_RE.search(head):
+        return True
+    # replies relayed through a job board ("Re: Company - Role") answer an application
+    return "hirist" in email["sender"].lower() and subject.lower().startswith("re:")
 
 
 def _extract_prompt(email: dict) -> str:
@@ -157,7 +173,7 @@ def _extract_prompt(email: dict) -> str:
 {_email_block(email)}
 
 Return JSON:
-{{"is_application_confirmation": <true only if it confirms the candidate applied to a specific job>,
+{{"is_application_confirmation": <true if it shows the candidate applied to a job: a confirmation, acknowledgement, status link, or a reply to their application>,
   "company": "company the candidate applied to",
   "role": "job title",
   "location": "job location if stated, else empty",
@@ -190,14 +206,15 @@ def _new_application(email: dict, jobs: list[dict]) -> dict:
     review = {"action": "review", "page_id": None, "updates": {},
               "reason": f"possible new application, unclear details ({conf:.2f})"}
 
-    if not read.get("is_application_confirmation") or len(company) < 2 or len(role) < 2 \
-            or conf < MATCH_CONFIDENCE:
+    if not read.get("is_application_confirmation") or len(company) < 2 or conf < NEW_APP_CONFIDENCE:
         return review
+    if len(role) < 2:
+        role = "Manual application"        # role not stated in the email
 
     key = _company_key(company)
     haystack = (f"{email['sender']} {email['subject']} {email.get('snippet', '')} "
-                f"{email['body'][:EVIDENCE_CHARS]} {' '.join(email.get('links', []))}").lower()
-    if not key or key not in haystack:     # the company must really appear in the email
+                f"{email['body'][:EVIDENCE_CHARS]} {' '.join(email.get('links', []))}")
+    if not key or not _has_word(key, haystack):   # the company must really appear in the email
         return review
 
     for j in jobs:                         # already tracked under any status -> nothing to add
@@ -236,7 +253,10 @@ def process_email(email: dict, jobs: list[dict]) -> dict:
     match_conf = _num(read.get("confidence"))
     job = candidates[idx] if isinstance(idx, int) and 0 <= idx < len(candidates) else None
 
-    if not job or match_conf < MATCH_CONFIDENCE:
+    if not job:                            # not one of the tracked jobs: treat as a manual application
+        return _new_application(email, jobs)
+
+    if match_conf < MATCH_CONFIDENCE:
         return {
             "action": "review",
             "page_id": job["page_id"] if job else None,

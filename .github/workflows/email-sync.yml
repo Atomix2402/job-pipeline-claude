@@ -10,6 +10,10 @@ on:
         description: "Dry run (reads emails and calls the LLM, writes nothing to Notion)"
         type: boolean
         default: true
+      reset_state:
+        description: "Forget which emails were already processed (re-read everything in the lookback)"
+        type: boolean
+        default: false
       lookback_hours:
         description: "How many hours of email to scan (scheduled runs always use 24)"
         type: string
@@ -43,6 +47,10 @@ jobs:
           path: state/processed.json
           key: processed-${{ github.run_id }}
           restore-keys: processed-
+
+      - name: Reset processed-email list
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.reset_state }}
+        run: rm -f state/processed.json
 
       - name: Run email sync
         env:
